@@ -33,70 +33,122 @@ export function validateTrack(track: TrackRecord): boolean {
 }
 
 // ── SFX / production-music detection ────────────────────────────────────────
-// Genres that are NOT real songs (jingles, logos, stingers, production beds…)
-const SFX_GENRES = new Set([
-  'logo', 'stinger', 'jingle', 'intro', 'trailer',
-  'production', 'loop', 'musicbed', 'kidsquirky',
+// Jamendo's catalog mixes real songs with stock/production music (jingles,
+// logos, loops, "beds", "Upbeat Motivational Corporate Rock" for videos…).
+// Only real songs should be imported.
+
+const normTag = (s: string) => s.toLowerCase().replace(/[\s_-]/g, '');
+
+// Genre / vartag values that are NOT real songs. Checked against EVERY genre
+// and vartag Jamendo returns, not just the first one.
+const SFX_TAGS = new Set([
+  'logo', 'logos', 'stinger', 'jingle', 'jingles', 'intro', 'trailer',
+  'production', 'productionmusic', 'loop', 'loops', 'musicbed', 'bed',
+  'kidsquirky', 'sfx', 'soundeffect', 'soundeffects', 'soundfx', 'foley',
+  'corporate', 'advertising', 'advert', 'commercial', 'commercials',
+  'background', 'backgroundmusic', 'royaltyfree', 'stockmusic', 'ringtone',
+  'promo', 'teaser', 'presentation', 'vlog', 'youtube', 'podcast',
 ]);
 
-const SFX_TITLE_PATTERNS: RegExp[] = [
+// Patterns that mark non-songs anywhere in the title or album.
+const SFX_TEXT_PATTERNS: RegExp[] = [
   /\bsfx\b/i,
-  /\bsound\s*effect/i,
+  /\bsound\s*effects?\b/i,
   /\bsound\s*fx\b/i,
+  /\bfoley\b/i,
+  /\bjingles?\b(?!\s*bells?)/i,        // but not "Jingle Bells (Rock Version)"
   /\blogo\b/i,
   /\bident\b/i,
-  /\bstinger\b/i,
+  /\bstingers?\b/i,
   /\btrailer\b/i,
+  /\bteaser\b/i,
+  /\bloop\s*\d+\b/i,                   // "Rocking Horizon Loop 1", "Power Surge Loop1"
+  /[-–(\[|]\s*(loop|bed)\b/i,          // "Rock Energy - Loop", "Rock Energy - Bed", "(Loop)"
+  /\b(action|rock|corporate|cinematic|sport)\s+loop\b/i,
+  /\bloop(ed)?\s+version\b/i,
+  /\bmusic\s*bed\b/i,
+  /\bbackground\s*(music|rock|indie|pop|metal|guitar|piano|ambient|track|energy)\b/i,
+  /\bsoft\s+background\b/i,
+  /\sbackground\s*$/i,                 // "Pop Punk Fun Background", "Rock Guitar Background"
+  /\bpromo\s+(opener|intro|music)\b/i,
+  /\bcorporate\b/i,
+  /\b(advertising|advert)\b/i,
+  /\bcommercial\s*(music|rock|pop|track|use)\b/i,
+  /\bmotivational\b/i,
+  /\b(royalty|copyright)[\s-]*free\b/i,
+  /\bno\s*copyright\b/i,
+  /\bstock\s*music\b/i,
+  /\bproduction\s*music\b/i,
+  /\bfull\s*track\b/i,                 // stock-library "(Full Track)" vs. 30s/60s cuts
   /\b\d+\s*sec(ond)?s?\b/i,            // "15 sec", "30 seconds"
   /\bshort\s*(version|edit|mix)\b/i,
-  /\bfoley\b/i,
+  /\bfor\s+(videos?|youtube|vlogs?|presentations?|commercials?|advertising|ads|tiktok|reels?|podcasts?)\b/i,
+  /\b(vlog|tiktok|podcast)\b/i,
+  /\bsports?\s*(rock|music|promo|intro|background)\b/i,
+  /\b(soundtracks?|music)\s+for\s+videos?\b/i,
+  /\btitles?\s*begin\b/i,
 ];
+
+// Mood words typical of stock-library titles. Two or more in the same title
+// ("Upbeat Energetic Uplifting Fun", "Positive Epic Energetic Rock") → stock.
+const STOCK_DESCRIPTORS =
+  /\b(upbeat|uplifting|motivational|motivation|inspiring|inspirational|energetic|positive|epic|cinematic|corporate|background|happy|sport|sports|driving|powerful|heroic|optimistic|bright|dramatic|intense|action|advertising)\b/gi;
 
 const SFX_ARTIST_PATTERNS: RegExp[] = [
   /\bsound\s*effect/i,
   /\bsfx\b/i,
   /\bsound\s*library/i,
   /\baudio\s*library/i,
+  /\bmusic\s*library/i,
   /\bfree\s*sound/i,
   /\bzapsplat/i,
   /\bpixabay/i,
   /\bsound\s*design/i,
   /\bfoley\b/i,
-  /\bstock\s*audio/i,
+  /\bstock\s*(audio|music)/i,
+  /\bproduction\s*music\b/i,
+  /\bcorporate\s*sounds?\b/i,
+  /\bmotivational\s*studio\b/i,
+  /\bbackground\s*music\b/i,
+  /\broyalty[\s-]*free\b/i,
 ];
 
 /**
  * Returns `true` when a track looks like a sound effect, jingle, logo,
- * stinger, production bed, or any other non-song audio.
+ * stinger, loop, production bed, stock/background music or any other
+ * non-song audio.
  */
 export function isSfxTrack(track: {
   title?: string;
   artist?: string;
   album?: string;
   genre?: string;
+  genres?: string[];
+  vartags?: string[];
   duration?: number;
 }): boolean {
-  const genre = (track.genre || '').toLowerCase().replace(/[\s-]/g, '');
-
-  if (SFX_GENRES.has(genre)) return true;
+  const tags = [track.genre || '', ...(track.genres || []), ...(track.vartags || [])]
+    .map(normTag)
+    .filter(Boolean);
+  if (tags.some((t) => SFX_TAGS.has(t))) return true;
 
   const artist = track.artist || '';
-  for (const pat of SFX_ARTIST_PATTERNS) {
-    if (pat.test(artist)) return true;
-  }
+  if (SFX_ARTIST_PATTERNS.some((pat) => pat.test(artist))) return true;
 
   const title = track.title || '';
-  for (const pat of SFX_TITLE_PATTERNS) {
-    if (pat.test(title)) return true;
+  const album = track.album || '';
+  for (const text of [title, album]) {
+    if (SFX_TEXT_PATTERNS.some((pat) => pat.test(text))) return true;
+    const descriptors = new Set((text.match(STOCK_DESCRIPTORS) || []).map((w) => w.toLowerCase()));
+    if (descriptors.size >= 2) return true;
   }
 
   const duration = track.duration || 0;
-  if (duration > 0 && duration <= 15) return true;
+  if (duration > 0 && duration <= 20) return true;
 
-  if (duration > 0 && duration <= 30) {
-    const album = track.album || '';
-    if (/\b(loop|bed|background|vlog|reel|tiktok|podcast|corporate)\b/i.test(album)) return true;
-    if (/\b(loop|bed|background|vlog|reel|tiktok|podcast|corporate)\b/i.test(title)) return true;
+  // Album intros/outros/interludes/skits are not songs on their own
+  if (duration > 0 && duration < 90 && /^\s*(intro|outro|interlude|skit|itro)\b/i.test(title)) {
+    return true;
   }
 
   return false;

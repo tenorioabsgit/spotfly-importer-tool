@@ -38,6 +38,7 @@ interface JamendoTrack {
   musicinfo?: {
     tags?: {
       genres?: string[];
+      vartags?: string[];
     };
   };
 }
@@ -146,6 +147,8 @@ export async function fetchJamendo(
             artist: t.artist_name,
             album: t.album_name,
             genre: trackGenre,
+            genres: t.musicinfo?.tags?.genres,
+            vartags: t.musicinfo?.tags?.vartags,
             duration: t.duration,
           };
           if (isSfxTrack(candidate)) {
@@ -208,6 +211,8 @@ export async function fetchJamendo(
           artist: t.artist_name,
           album: t.album_name,
           genre: trackGenre,
+          genres: t.musicinfo?.tags?.genres,
+          vartags: t.musicinfo?.tags?.vartags,
           duration: t.duration,
         };
         if (isSfxTrack(candidate)) {
