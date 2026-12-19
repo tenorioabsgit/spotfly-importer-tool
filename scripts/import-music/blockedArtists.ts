@@ -26,5 +26,5 @@ export const BLOCKED_ARTISTS: ReadonlyMap<string, string> = new Map([
   ['605646', 'Dagored'], ['537040', 'Puzzle Music'], ['498339', 'corporatemusic'],
   ['604529', 'Elis Lane'], ['522843', 'Nargo'], ['537494', 'HemlockRecords'],
   ['542067', 'Energysound'], ['554114', 'OctoSound'], ['535822', 'Music-Panda'],
-  ['464776', 'The ARTISANS Beats'], ['498429', 'Amoebacrew'],
+  ['606581', 'LiveMusics'], ['464776', 'The ARTISANS Beats'], ['498429', 'Amoebacrew'],
 ]);
