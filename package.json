@@ -8,6 +8,7 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "web": "expo start --web",
+    "test:import": "tsx --test scripts/import-music/*.test.ts",
     "import-music": "npx tsx scripts/import-music/index.ts",
     "import-music:dry-run": "DRY_RUN=1 npx tsx scripts/import-music/index.ts"
   },

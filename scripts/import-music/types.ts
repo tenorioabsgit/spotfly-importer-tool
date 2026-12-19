@@ -18,6 +18,8 @@ export interface SourceResult {
   sourceName: string;
   tracks: TrackRecord[];
   errors: string[];
+  /** Persists the next search position. Call only once every new track was handled. */
+  commit?: () => Promise<void>;
 }
 
 export interface ImportStats {

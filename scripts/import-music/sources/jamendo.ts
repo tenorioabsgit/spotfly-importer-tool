@@ -36,6 +36,7 @@ interface JamendoTrack {
   image: string;
   license_ccurl: string;
   musicinfo?: {
+    vocalinstrumental?: string;
     tags?: {
       genres?: string[];
       vartags?: string[];
@@ -83,23 +84,20 @@ export async function fetchJamendo(
     lastRun: '',
   };
 
-  try {
-    const { data, error } = await client
-      .from('import_state')
-      .select('genre_index, sort_index, global_offset, last_run')
-      .eq('source', SOURCE)
-      .maybeSingle();
-    if (error) throw error;
-    if (data) {
-      state = {
-        genreIndex: data.genre_index,
-        sortIndex: data.sort_index,
-        globalOffset: data.global_offset,
-        lastRun: data.last_run,
-      };
-    }
-  } catch (e) {
-    log(SOURCE, `Could not load state: ${(e as Error).message}`);
+  // An unreadable position must abort the run: falling back to zero would later overwrite the real one.
+  const { data: saved, error: stateError } = await client
+    .from('import_state')
+    .select('genre_index, sort_index, global_offset, last_run')
+    .eq('source', SOURCE)
+    .maybeSingle();
+  if (stateError) throw new Error(`Could not load import state: ${stateError.message}`);
+  if (saved) {
+    state = {
+      genreIndex: saved.genre_index,
+      sortIndex: saved.sort_index,
+      globalOffset: saved.global_offset,
+      lastRun: saved.last_run,
+    };
   }
 
   // Strategy 1: Fetch by genre rotation (5 genres per run, 5 pages each)
@@ -129,7 +127,7 @@ export async function fetchJamendo(
           break;
         }
 
-        const data: JamendoResponse = await response.json();
+        const data: JamendoResponse = (await response.json()) as JamendoResponse;
         if (data.headers.code !== 0) {
           errors.push(`API error ${data.headers.code} on ${genre} page ${page + 1}`);
           break;
@@ -150,6 +148,8 @@ export async function fetchJamendo(
             genres: t.musicinfo?.tags?.genres,
             vartags: t.musicinfo?.tags?.vartags,
             duration: t.duration,
+            artistId: t.artist_id,
+            vocalInstrumental: t.musicinfo?.vocalinstrumental,
           };
           if (isSfxTrack(candidate)) {
             sfxSkipped++;
@@ -183,6 +183,7 @@ export async function fetchJamendo(
 
   // Strategy 2: Global offset scan (catch everything not tagged by genre)
   const globalPages = 5;
+  let reachedEnd = false;
   for (let page = 0; page < globalPages; page++) {
     try {
       const offset = state.globalOffset + page * PAGE_SIZE;
@@ -194,9 +195,15 @@ export async function fetchJamendo(
       const response = await fetch(url);
       requestCount++;
 
-      if (!response.ok) break;
-      const data: JamendoResponse = await response.json();
-      if (data.headers.code !== 0) break;
+      if (!response.ok) {
+        errors.push(`HTTP ${response.status} on global offset ${offset}`);
+        break;
+      }
+      const data: JamendoResponse = (await response.json()) as JamendoResponse;
+      if (data.headers.code !== 0) {
+        errors.push(`API error ${data.headers.code} on global offset ${offset}`);
+        break;
+      }
 
       for (const t of data.results) {
         if (!t.audio && !t.audiodownload) continue;
@@ -214,6 +221,8 @@ export async function fetchJamendo(
           genres: t.musicinfo?.tags?.genres,
           vartags: t.musicinfo?.tags?.vartags,
           duration: t.duration,
+          artistId: t.artist_id,
+          vocalInstrumental: t.musicinfo?.vocalinstrumental,
         };
         if (isSfxTrack(candidate)) {
           sfxSkipped++;
@@ -237,34 +246,30 @@ export async function fetchJamendo(
         );
       }
 
-      if (data.results.length < PAGE_SIZE) break;
+      if (data.results.length < PAGE_SIZE) {
+        reachedEnd = true; // end of the catalogue: start over next time
+        break;
+      }
       await sleep(500);
     } catch (err) {
       errors.push(`global offset error: ${(err as Error).message}`);
     }
   }
 
-  // Save updated state (skipped entirely in DRY_RUN so a dry run never advances pagination)
-  if (process.env.DRY_RUN === '1') {
-    log(SOURCE, 'DRY RUN: state not saved');
-  } else {
-    try {
-      const genreIndex = (state.genreIndex + genresToFetch) % GENRES.length;
-      const globalOffset = state.globalOffset + globalPages * PAGE_SIZE;
-      const { error } = await client.from('import_state').upsert({
-        source: SOURCE,
-        genre_index: genreIndex,
-        sort_index: (state.sortIndex + 1) % SORT_ORDERS.length,
-        global_offset: globalOffset,
-        last_run: new Date().toISOString(),
-      });
-      if (error) throw error;
-      log(SOURCE, `State saved: genreIdx=${genreIndex}, globalOffset=${globalOffset}`);
-    } catch (e) {
-      log(SOURCE, `Could not save state: ${(e as Error).message}`);
-    }
-  }
+  const next = {
+    source: SOURCE,
+    genre_index: (state.genreIndex + genresToFetch) % GENRES.length,
+    sort_index: (state.sortIndex + 1) % SORT_ORDERS.length,
+    global_offset: reachedEnd ? 0 : state.globalOffset + globalPages * PAGE_SIZE,
+  };
+  const commit = async () => {
+    const { error } = await client
+      .from('import_state')
+      .upsert({ ...next, last_run: new Date().toISOString() });
+    if (error) throw new Error(`Could not save import state: ${error.message}`);
+    log(SOURCE, `State saved: genreIdx=${next.genre_index}, globalOffset=${next.global_offset}`);
+  };
 
   log(SOURCE, `Fetched ${tracks.length} unique tracks (${requestCount} API calls, ${sfxSkipped} SFX skipped, ${errors.length} errors)`);
-  return { sourceName: SOURCE, tracks, errors };
+  return { sourceName: SOURCE, tracks, errors, commit };
 }

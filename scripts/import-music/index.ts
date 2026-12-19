@@ -2,7 +2,7 @@ import { getSupabaseClient } from './supabaseClient';
 import { fetchJamendo } from './sources/jamendo';
 import { uploadTrackMedia } from './storage';
 import { TrackRecord, ImportStats, SourceResult } from './types';
-import { log, validateTrack } from './utils';
+import { canAdvance, log, validateTrack } from './utils';
 import { SupabaseClient } from '@supabase/supabase-js';
 
 const EXISTENCE_CHECK_CHUNK = 200;
@@ -21,12 +21,16 @@ async function main() {
 
   const allTracks: TrackRecord[] = [];
   const allStats: ImportStats[] = [];
+  const commits: Array<() => Promise<void>> = [];
+  let sourceErrors = 0;
 
   for (const result of results) {
     if (result.status === 'fulfilled') {
       const sr: SourceResult = result.value;
       const valid = sr.tracks.filter(validateTrack);
       allTracks.push(...valid);
+      if (sr.commit) commits.push(sr.commit);
+      sourceErrors += sr.errors.length;
 
       if (sr.errors.length > 0) {
         log(sr.sourceName, `Warnings: ${sr.errors.join('; ')}`);
@@ -41,6 +45,7 @@ async function main() {
       });
     } else {
       log('main', `Source failed: ${result.reason}`);
+      sourceErrors++;
       allStats.push({
         source: 'unknown',
         fetched: 0,
@@ -70,13 +75,15 @@ async function main() {
   }
 
   let writtenCount = 0;
+  let stoppedEarly = false;
+  let serverFailures = 0;
 
   if (newTracks.length > 0 && process.env.DRY_RUN !== '1') {
     log('main', `Uploading ${newTracks.length} tracks to Supabase Storage...`);
 
     const UPLOAD_CONCURRENCY = 3;
     const WRITE_FLUSH_SIZE = 10;
-    const DEADLINE_MS = 16 * 60 * 1000; // stay under the workflow's timeout-minutes: 20
+    const DEADLINE_MS = 50 * 60 * 1000; // stay under the workflow's timeout-minutes: 60
     let uploaded = 0;
     let skipped = 0;
     let pending: TrackRecord[] = [];
@@ -84,12 +91,20 @@ async function main() {
     for (let i = 0; i < newTracks.length; i += UPLOAD_CONCURRENCY) {
       if (Date.now() - startTime > DEADLINE_MS) {
         log('main', `Time budget reached at ${i}/${newTracks.length} tracks; stopping early for a clean exit`);
+        stoppedEarly = true;
         break;
       }
       const chunk = newTracks.slice(i, i + UPLOAD_CONCURRENCY);
       await Promise.allSettled(
         chunk.map(async (track) => {
-          const result = await uploadTrackMedia(client, track.id, track.audio_url, track.artwork);
+          let result;
+          try {
+            result = await uploadTrackMedia(client, track.id, track.audio_url, track.artwork);
+          } catch (err) {
+            log('main', `WARN: server failure on ${track.id}: ${(err as Error).message}`);
+            serverFailures++;
+            return;
+          }
           if (result) {
             track.audio_url = result.audioUrl;
             track.artwork = result.artwork;
@@ -124,6 +139,19 @@ async function main() {
     }
   }
 
+  // The search position only moves on when nothing was left behind; otherwise the next run
+  // fetches the same pages again and the dedup above skips what is already stored.
+  if (process.env.DRY_RUN === '1') {
+    log('main', '[DRY RUN] Search position not saved');
+  } else if (canAdvance({ stoppedEarly, serverFailures, sourceErrors })) {
+    for (const commit of commits) await commit();
+  } else {
+    log(
+      'main',
+      `Search position kept: stoppedEarly=${stoppedEarly} serverFailures=${serverFailures} sourceErrors=${sourceErrors}`
+    );
+  }
+
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
   log('main', '=== Import Summary ===');
   for (const stat of allStats) {
@@ -134,6 +162,7 @@ async function main() {
   }
   log('main', `Total new tracks written: ${writtenCount}`);
   log('main', `Completed in ${elapsed}s`);
+  if (results.every((r) => r.status === 'rejected')) process.exitCode = 1;
 }
 
 async function getExistingIds(client: SupabaseClient, ids: string[]): Promise<Set<string>> {

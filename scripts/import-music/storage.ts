@@ -1,6 +1,9 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import { log } from './utils';
 
+/** Our own Storage refused or could not be reached (as opposed to a broken file at the source). */
+export class StorageUnavailableError extends Error {}
+
 /** Download a remote URL into a Buffer. Returns null on failure. */
 export async function downloadToBuffer(
   url: string,
@@ -42,7 +45,11 @@ export async function uploadToStorage(
     contentType,
     upsert: true,
   });
-  if (error) throw new Error(`Supabase Storage upload failed: ${error.message}`);
+  if (error) {
+    throw Object.assign(new Error(`Supabase Storage upload failed: ${error.message}`), {
+      status: Number((error as { status?: number }).status) || 0,
+    });
+  }
 
   const { data } = client.storage.from(bucket).getPublicUrl(objectPath);
   return data.publicUrl;
@@ -50,7 +57,8 @@ export async function uploadToStorage(
 
 /**
  * Download from a remote URL and upload to a Supabase Storage bucket.
- * Returns the public URL, or null on failure.
+ * Returns the public URL, or null when the file cannot be downloaded or is rejected.
+ * Throws StorageUnavailableError when our own server fails, so the run can retry it later.
  */
 export async function transferToStorage(
   client: SupabaseClient,
@@ -66,8 +74,12 @@ export async function transferToStorage(
   try {
     return await uploadToStorage(client, bucket, downloaded.buffer, objectPath, contentType);
   } catch (err) {
-    log('storage', `Upload failed for ${bucket}/${objectPath}: ${(err as Error).message}`);
-    return null;
+    // 400/413/415/422: this one file is unacceptable. Retrying forever would freeze the import.
+    if ([400, 413, 415, 422].includes((err as { status?: number }).status ?? 0)) {
+      log('storage', `Rejected ${bucket}/${objectPath}: ${(err as Error).message}`);
+      return null;
+    }
+    throw new StorageUnavailableError(`${bucket}/${objectPath}: ${(err as Error).message}`);
   }
 }
 

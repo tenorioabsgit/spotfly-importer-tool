@@ -1,3 +1,4 @@
+import { BLOCKED_ARTISTS } from './blockedArtists';
 import { TrackRecord } from './types';
 
 export function sleep(ms: number): Promise<void> {
@@ -39,15 +40,19 @@ export function validateTrack(track: TrackRecord): boolean {
 
 const normTag = (s: string) => s.toLowerCase().replace(/[\s_-]/g, '');
 
-// Genre / vartag values that are NOT real songs. Checked against EVERY genre
-// and vartag Jamendo returns, not just the first one.
-const SFX_TAGS = new Set([
-  'logo', 'logos', 'stinger', 'jingle', 'jingles', 'intro', 'trailer',
-  'production', 'productionmusic', 'loop', 'loops', 'musicbed', 'bed',
+// Tags that mean "not a song" on a short or standalone track without vocals.
+const HARD_TAGS = new Set([
+  'logo', 'logos', 'stinger', 'jingle', 'jingles', 'productionmusic', 'musicbed',
   'kidsquirky', 'sfx', 'soundeffect', 'soundeffects', 'soundfx', 'foley',
-  'corporate', 'advertising', 'advert', 'commercial', 'commercials',
-  'background', 'backgroundmusic', 'royaltyfree', 'stockmusic', 'ringtone',
-  'promo', 'teaser', 'presentation', 'vlog', 'youtube', 'podcast',
+  'royaltyfree', 'stockmusic', 'ringtone', 'corporate',
+]);
+
+// Bands also use these ("podcast", "commercial"...), so it takes two of them on an
+// instrumental published as a standalone single, the way stock libraries publish.
+const SOFT_TAGS = new Set([
+  'intro', 'trailer', 'production', 'loop', 'loops', 'bed', 'advertising', 'advert',
+  'commercial', 'commercials', 'background', 'backgroundmusic', 'promo', 'teaser',
+  'presentation', 'vlog', 'youtube', 'podcast',
 ]);
 
 // Patterns that mark non-songs anywhere in the title or album.
@@ -87,7 +92,53 @@ const SFX_TEXT_PATTERNS: RegExp[] = [
   /\bsports?\s*(rock|music|promo|intro|background)\b/i,
   /\b(soundtracks?|music)\s+for\s+videos?\b/i,
   /\btitles?\s*begin\b/i,
+  /\(\d{1,2}:\d\d\)\s*$/,               // "Flying Kites (0:29)"
+  /\b\d+\s*min(ute)?s?\s+edit\b/i,
+  /\bfull\s+length\b/i,
+  /\b(underscore|bumper)\s+music\b/i,
+  /\bcue\s+loop\b/i,
+  /\bversion\s+without\s+(voices?|vocals?)\b/i,
+  /\bfree\s+(\w+\s+)?music\b|\bmusic\s+(\w+\s+)?free\b/i,
+  /\bringtone\b/i,
+  /\bbacking\s*track\b/i,
+  /\bkaraoke\b/i,
+  /\bcommercial\s+sample\b/i,
+  /\b[Ii]nterview\s+(with|mit|avec|con|\+|[A-Z])/,
 ];
+
+// "Rock 70s", "Best of the 90s": a decade, not a cut length. "60s" can be either, so it
+// only counts as a cut on a standalone instrumental ("Starve The Machine 60s").
+const DECADE = /\b[5-9]0\s?s\s*$/i;
+const CUT_LENGTH = /\b[1-9]\d\s?s\s*$/i;
+
+// Vocabulary of stock titles. A standalone instrumental whose title has nothing but
+// these words ("Action Hard Rock", "Happy Pop Punk") is a catalogue label, not a song name.
+const GENRE_WORDS = new Set(
+  ('rock metal punk pop indie grunge metalcore deathcore alternative electro electronic dubstep trap funk ' +
+    'blues folk surf garage djent industrial heavy hard soft classic modern retro vintage acoustic ambient guitar ' +
+    'guitars dark drum drums percussion music track song theme beat beats instrumental version full short long and the a of with for in to').split(' ')
+);
+const MOOD_WORDS = new Set(
+  ('energy energetic upbeat uplifting motivational motivation inspiring inspirational positive epic cinematic corporate ' +
+    'background happy sport sports extreme driving powerful power optimistic dramatic intense action advertising aggressive ' +
+    'agressive fun summer travel racing fashion stylish stomp dirty cool melodic cheerful dynamic confident gaming workout ' +
+    'fitness party vibe vibes mood anthem').split(' ')
+);
+
+function isStockLabel(title: string): boolean {
+  const words = title.toLowerCase().match(/[\p{L}\d]+/gu) || [];
+  const moods = words.filter((w) => MOOD_WORDS.has(w)).length;
+  const genres = words.filter((w) => GENRE_WORDS.has(w)).length;
+  return words.length >= 2 && moods >= 1 && genres >= 1 && moods + genres === words.length;
+}
+
+/** Jamendo returns titles with HTML entities ("&quot;", "&#039;"). */
+function decode(text: string): string {
+  return text
+    .replace(/&#0?39;|&rsquo;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&');
+}
 
 // Mood words typical of stock-library titles. Two or more in the same title
 // ("Upbeat Energetic Uplifting Fun", "Positive Epic Energetic Rock") → stock.
@@ -126,19 +177,32 @@ export function isSfxTrack(track: {
   genres?: string[];
   vartags?: string[];
   duration?: number;
+  artistId?: string;
+  vocalInstrumental?: string;
 }): boolean {
+  if (BLOCKED_ARTISTS.has((track.artistId || '').replace('jamendo-artist-', ''))) return true;
+
+  const title = decode(track.title || '');
+  const album = decode(track.album || '');
+  const instrumental = track.vocalInstrumental === 'instrumental';
+  const single = title.trim().toLowerCase() === album.trim().toLowerCase();
+
   const tags = [track.genre || '', ...(track.genres || []), ...(track.vartags || [])]
     .map(normTag)
     .filter(Boolean);
-  if (tags.some((t) => SFX_TAGS.has(t))) return true;
+  const hard = tags.some((t) => HARD_TAGS.has(t));
+  if (hard && track.vocalInstrumental !== 'vocal' && (single || (track.duration || 0) < 120)) return true;
+  const soft = new Set(tags.filter((t) => SOFT_TAGS.has(t)));
+  if (instrumental && single && soft.size >= 2) return true;
+  if (instrumental && single && isStockLabel(title)) return true;
 
   const artist = track.artist || '';
   if (SFX_ARTIST_PATTERNS.some((pat) => pat.test(artist))) return true;
 
-  const title = track.title || '';
-  const album = track.album || '';
   for (const text of [title, album]) {
-    if (SFX_TEXT_PATTERNS.some((pat) => pat.test(text))) return true;
+    const sixty = /\b60\s?s\s*$/i.test(text) && !/\b(the|from|of|rock|style)\s+60\s?s\s*$/i.test(text);
+    const isCut = CUT_LENGTH.test(text) && (!DECADE.test(text) || (sixty && instrumental && single));
+    if (isCut || SFX_TEXT_PATTERNS.some((pat) => pat.test(text))) return true;
     const descriptors = new Set((text.match(STOCK_DESCRIPTORS) || []).map((w) => w.toLowerCase()));
     if (descriptors.size >= 2) return true;
   }
@@ -147,9 +211,15 @@ export function isSfxTrack(track: {
   if (duration > 0 && duration <= 20) return true;
 
   // Album intros/outros/interludes/skits are not songs on their own
-  if (duration > 0 && duration < 90 && /^\s*(intro|outro|interlude|skit|itro)\b/i.test(title)) {
+  if (
+    duration > 0 &&
+    duration < 90 &&
+    /^[\s\W\d]*(intro|outro|interlude|skit|itro|introduction|introducci[oó]n|interludio|interl[uú]dio)\b|\(skit\)/i.test(title)
+  ) {
     return true;
   }
+  // 30-second standalone instrumental: the standard advert cut
+  if (duration >= 28 && duration <= 31 && instrumental && single) return true;
 
   return false;
 }
@@ -175,6 +245,15 @@ export function isRockGenre(genre: string): boolean {
   if (ROCK_GENRES.has(lower)) return true;
   // Partial match for compound genres like "progressive metal"
   return [...ROCK_GENRES].some(rg => lower.includes(rg) || rg.includes(lower));
+}
+
+/** True when every track found in this run was handled, so the search may move on. */
+export function canAdvance(run: {
+  stoppedEarly: boolean;
+  serverFailures: number;
+  sourceErrors: number;
+}): boolean {
+  return !run.stoppedEarly && run.serverFailures === 0 && run.sourceErrors === 0;
 }
 
 export function log(source: string, message: string): void {

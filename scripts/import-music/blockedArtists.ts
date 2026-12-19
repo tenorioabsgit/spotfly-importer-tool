@@ -1,0 +1,30 @@
+/**
+ * Jamendo accounts that publish production/stock music (video beds, sport/advert cues,
+ * 30s/60s cuts), not songs. Reviewed by hand against the whole catalogue on 2026-12-19.
+ */
+export const BLOCKED_ARTISTS: ReadonlyMap<string, string> = new Map([
+  ['602081', 'Waveloom'], ['550212', 'Oleg Silukov'], ['602076', 'Soundore'],
+  ['501273', '83Crutch'], ['602078', 'SyncLab Music'], ['493416', 'Moanum Music'],
+  ['485295', 'GarsuMene'], ['527486', 'ZaharVips'], ['472415', 'Muza Production'],
+  ['545067', 'Stevesterry2'], ['509200', 'DHDMusic'], ['606964', 'Serjilio'],
+  ['462185', 'Energy Music'], ['499157', 'Heavenless'], ['553113', 'Osipov Vladimir'],
+  ['601863', 'Vlad Annenkov'], ['460469', 'Seastock'], ['586710', 'moodmode'],
+  ['540836', 'AudioDollar'], ['605565', 'BC Music'], ['561522', 'Kirill Kharchenko'],
+  ['604746', 'ANtarcticbreeze'], ['464169', 'ANtarcticbreeze'], ['512011', 'MokkaMusic'],
+  ['496607', 'LEXMusic'], ['475747', 'Abydos Music'], ['498667', 'SoundForYou'],
+  ['540327', 'AlexGrohl'], ['532535', 'Thesieryj'], ['513356', 'Emmraan'],
+  ['437980', 'MFYM'], ['534936', 'Вихлянцев Евгений'], ['375935', 'Akashic Records'],
+  ['502043', 'pinegroove'], ['555014', 'Bobby Cole'], ['552678', 'The_Mountain'],
+  ['540907', 'Berool'], ['553532', 'Max Marks'], ['522317', 'TaigaSoundProd'],
+  ['510114', 'BeardMusicStock'], ['485950', 'Marc Corominas Pujadó'], ['586533', 'Music Unlimited'],
+  ['345894', 'Freestyle Percussion Magik'], ['521961', 'TopTarGuit'], ['535635', 'MarcusWay'],
+  ['471325', 'DDmyzik'], ['489220', 'Olezhka MUSIC'], ['551289', 'Jackson Frost'],
+  ['483163', 'Alumo'], ['558001', 'Neo_Music'], ['589517', 'Shyam Vai'],
+  ['595393', 'Lowtone Music'], ['514152', 'ROCKisVIDA'], ['559281', 'ABSAudio'],
+  ['483960', 'Soundatelier'], ['513993', 'BFCmusic'], ['509010', 'SharpFourStudio'],
+  ['537900', 'Lite Saturation'], ['562286', 'Eduard Perelyhin'], ['488965', 'Sound Gallery by Dmitry Taras'],
+  ['605646', 'Dagored'], ['537040', 'Puzzle Music'], ['498339', 'corporatemusic'],
+  ['604529', 'Elis Lane'], ['522843', 'Nargo'], ['537494', 'HemlockRecords'],
+  ['542067', 'Energysound'], ['554114', 'OctoSound'], ['535822', 'Music-Panda'],
+  ['464776', 'The ARTISANS Beats'], ['498429', 'Amoebacrew'],
+]);
