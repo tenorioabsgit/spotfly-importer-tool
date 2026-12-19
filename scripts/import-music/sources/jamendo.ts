@@ -1,6 +1,6 @@
 import { TrackRecord, SourceResult } from '../types';
 import { sanitizeTrack, sleep, log, isRockGenre, isSfxTrack } from '../utils';
-import { SupabaseClient } from '@supabase/supabase-js';
+import { ImportState } from '../catalog';
 
 const SOURCE = 'jamendo';
 const BASE_URL = 'https://api.jamendo.com/v3.0/tracks/';
@@ -53,15 +53,8 @@ interface JamendoResponse {
   results: JamendoTrack[];
 }
 
-interface JamendoState {
-  genreIndex: number;
-  sortIndex: number;
-  globalOffset: number;
-  lastRun: string;
-}
-
 export async function fetchJamendo(
-  client: SupabaseClient
+  state: ImportState
 ): Promise<SourceResult> {
   const clientId = process.env.JAMENDO_CLIENT_ID;
   if (!clientId) {
@@ -75,30 +68,6 @@ export async function fetchJamendo(
   const tracks: TrackRecord[] = [];
   const errors: string[] = [];
   const seen = new Set<string>();
-
-  // Load state from Supabase
-  let state: JamendoState = {
-    genreIndex: 0,
-    sortIndex: 0,
-    globalOffset: 0,
-    lastRun: '',
-  };
-
-  // An unreadable position must abort the run: falling back to zero would later overwrite the real one.
-  const { data: saved, error: stateError } = await client
-    .from('import_state')
-    .select('genre_index, sort_index, global_offset, last_run')
-    .eq('source', SOURCE)
-    .maybeSingle();
-  if (stateError) throw new Error(`Could not load import state: ${stateError.message}`);
-  if (saved) {
-    state = {
-      genreIndex: saved.genre_index,
-      sortIndex: saved.sort_index,
-      globalOffset: saved.global_offset,
-      lastRun: saved.last_run,
-    };
-  }
 
   // Strategy 1: Fetch by genre rotation (5 genres per run, 5 pages each)
   const genresToFetch = 5;
@@ -256,20 +225,13 @@ export async function fetchJamendo(
     }
   }
 
-  const next = {
-    source: SOURCE,
-    genre_index: (state.genreIndex + genresToFetch) % GENRES.length,
-    sort_index: (state.sortIndex + 1) % SORT_ORDERS.length,
-    global_offset: reachedEnd ? 0 : state.globalOffset + globalPages * PAGE_SIZE,
-  };
-  const commit = async () => {
-    const { error } = await client
-      .from('import_state')
-      .upsert({ ...next, last_run: new Date().toISOString() });
-    if (error) throw new Error(`Could not save import state: ${error.message}`);
-    log(SOURCE, `State saved: genreIdx=${next.genre_index}, globalOffset=${next.global_offset}`);
+  const next: ImportState = {
+    ...state,
+    genreIndex: (state.genreIndex + genresToFetch) % GENRES.length,
+    sortIndex: (state.sortIndex + 1) % SORT_ORDERS.length,
+    globalOffset: reachedEnd ? 0 : state.globalOffset + globalPages * PAGE_SIZE,
   };
 
   log(SOURCE, `Fetched ${tracks.length} unique tracks (${requestCount} API calls, ${sfxSkipped} SFX skipped, ${errors.length} errors)`);
-  return { sourceName: SOURCE, tracks, errors, commit };
+  return { sourceName: SOURCE, tracks, errors, next };
 }

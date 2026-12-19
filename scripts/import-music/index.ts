@@ -1,190 +1,124 @@
-import { getSupabaseClient } from './supabaseClient';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  addTracks, followDrive, loadCatalog, loadState, publishCatalog, saveState,
+} from './catalog';
+import { downloadToBuffer } from './download';
+import { DriveFile, listDrive, Shelf, uploadTree } from './drive';
 import { fetchJamendo } from './sources/jamendo';
-import { uploadTrackMedia } from './storage';
-import { TrackRecord, ImportStats, SourceResult } from './types';
+import { TrackRecord } from './types';
 import { canAdvance, log, validateTrack } from './utils';
-import { SupabaseClient } from '@supabase/supabase-js';
 
-const EXISTENCE_CHECK_CHUNK = 200;
-const WRITE_BATCH_SIZE = 500;
+const DRY_RUN = process.env.DRY_RUN === '1';
+const BATCH = 60; // tracks per upload + publish: what a crash can cost at most
+const DOWNLOADS = 4;
+const DEADLINE_MS = 45 * 60 * 1000; // stay under the workflow's timeout-minutes: 60
 
+/** Jamendo -> "Spotfly/mp3" in Google Drive -> catalog.json on Cloudflare. */
 async function main() {
-  log('main', '=== Spotfly Music Import Starting ===');
   const startTime = Date.now();
+  log('main', '=== Spotfly Music Import Starting ===');
 
-  const client = getSupabaseClient();
-  log('main', 'Supabase client initialized');
+  const [catalog, state, files] = await Promise.all([loadCatalog(), loadState(), listDrive()]);
+  log('main', `Catalogue: ${catalog.tracks.length} tracks; Drive: ${files.length} files`);
 
-  const results = await Promise.allSettled([
-    fetchJamendo(client),
-  ]);
+  const source = await fetchJamendo(state);
+  if (source.errors.length) log(source.sourceName, `Warnings: ${source.errors.join('; ')}`);
+  const valid = source.tracks.filter(validateTrack);
+  const skip = new Set([...catalog.tracks.map((t) => t.sourceId), ...state.removed]);
+  const fresh = valid.filter((t) => !skip.has(t.id));
+  log('main', `After dedup: ${fresh.length} new, ${valid.length - fresh.length} duplicates`);
 
-  const allTracks: TrackRecord[] = [];
-  const allStats: ImportStats[] = [];
-  const commits: Array<() => Promise<void>> = [];
-  let sourceErrors = 0;
-
-  for (const result of results) {
-    if (result.status === 'fulfilled') {
-      const sr: SourceResult = result.value;
-      const valid = sr.tracks.filter(validateTrack);
-      allTracks.push(...valid);
-      if (sr.commit) commits.push(sr.commit);
-      sourceErrors += sr.errors.length;
-
-      if (sr.errors.length > 0) {
-        log(sr.sourceName, `Warnings: ${sr.errors.join('; ')}`);
-      }
-
-      allStats.push({
-        source: sr.sourceName,
-        fetched: sr.tracks.length,
-        newTracks: 0,
-        skippedDuplicates: 0,
-        errors: sr.errors.length,
-      });
-    } else {
-      log('main', `Source failed: ${result.reason}`);
-      sourceErrors++;
-      allStats.push({
-        source: 'unknown',
-        fetched: 0,
-        newTracks: 0,
-        skippedDuplicates: 0,
-        errors: 1,
-      });
-    }
+  if (DRY_RUN) {
+    for (const t of fresh.slice(0, 10)) log('main', `  - ${t.id}: "${t.title}" by ${t.artist} [${t.genre}]`);
+    log('main', '[DRY RUN] Nothing written');
+    return;
   }
 
-  log('main', `Total valid tracks fetched: ${allTracks.length}`);
-
-  const existingIds = await getExistingIds(client, allTracks.map((t) => t.id));
-  const newTracks = allTracks.filter((t) => !existingIds.has(t.id));
-  log(
-    'main',
-    `After dedup: ${newTracks.length} new, ${allTracks.length - newTracks.length} duplicates`
-  );
-
-  const sourcePrefixMap: Record<string, string> = { jamendo: 'jamendo-' };
-  for (const stat of allStats) {
-    const prefix = sourcePrefixMap[stat.source] || stat.source;
-    const sourceTracks = allTracks.filter((t) => t.id.startsWith(prefix));
-    const sourceNew = newTracks.filter((t) => t.id.startsWith(prefix));
-    stat.newTracks = sourceNew.length;
-    stat.skippedDuplicates = sourceTracks.length - sourceNew.length;
-  }
-
-  let writtenCount = 0;
+  const shelf = new Shelf(files, new Map(catalog.tracks.map((t) => [t.id, t.albumId])));
+  const trackIds = new Set(catalog.tracks.map((t) => t.id));
+  const known = new Set(files.filter((f) => trackIds.has(f.id)).map((f) => f.path));
+  const allFiles = new Map(files.map((f) => [f.path, f]));
+  let written = 0;
+  let skipped = 0;
   let stoppedEarly = false;
-  let serverFailures = 0;
 
-  if (newTracks.length > 0 && process.env.DRY_RUN !== '1') {
-    log('main', `Uploading ${newTracks.length} tracks to Supabase Storage...`);
-
-    const UPLOAD_CONCURRENCY = 3;
-    const WRITE_FLUSH_SIZE = 10;
-    const DEADLINE_MS = 50 * 60 * 1000; // stay under the workflow's timeout-minutes: 60
-    let uploaded = 0;
-    let skipped = 0;
-    let pending: TrackRecord[] = [];
-
-    for (let i = 0; i < newTracks.length; i += UPLOAD_CONCURRENCY) {
-      if (Date.now() - startTime > DEADLINE_MS) {
-        log('main', `Time budget reached at ${i}/${newTracks.length} tracks; stopping early for a clean exit`);
-        stoppedEarly = true;
-        break;
-      }
-      const chunk = newTracks.slice(i, i + UPLOAD_CONCURRENCY);
-      await Promise.allSettled(
-        chunk.map(async (track) => {
-          let result;
-          try {
-            result = await uploadTrackMedia(client, track.id, track.audio_url, track.artwork);
-          } catch (err) {
-            log('main', `WARN: server failure on ${track.id}: ${(err as Error).message}`);
-            serverFailures++;
-            return;
-          }
-          if (result) {
-            track.audio_url = result.audioUrl;
-            track.artwork = result.artwork;
-            pending.push(track);
-            uploaded++;
-          } else {
-            log('main', `WARN: Could not upload ${track.id} to Storage, skipping`);
-            skipped++;
-          }
-        })
-      );
-
-      if (pending.length >= WRITE_FLUSH_SIZE) {
-        await upsertTracks(client, pending);
-        writtenCount += pending.length;
-        log('main', `Progress: ${writtenCount}/${newTracks.length} tracks written`);
-        pending = [];
-      }
+  for (let i = 0; i < fresh.length; i += BATCH) {
+    if (Date.now() - startTime > DEADLINE_MS) {
+      log('main', `Time budget reached at ${i}/${fresh.length} tracks; stopping early for a clean exit`);
+      stoppedEarly = true;
+      break;
     }
-
-    if (pending.length > 0) {
-      await upsertTracks(client, pending);
-      writtenCount += pending.length;
-      log('main', `Progress: ${writtenCount}/${newTracks.length} tracks written`);
-    }
-
-    log('main', `Storage upload complete: ${uploaded} uploaded, ${skipped} skipped`);
-  } else if (process.env.DRY_RUN === '1') {
-    log('main', `[DRY RUN] Would write ${newTracks.length} tracks`);
-    for (const t of newTracks.slice(0, 5)) {
-      log('main', `  - ${t.id}: "${t.title}" by ${t.artist} [${t.genre}]`);
+    const batch = fresh.slice(i, i + BATCH);
+    const { placed, uploaded } = await storeBatch(batch, shelf, known);
+    for (const f of uploaded) allFiles.set(f.path, f);
+    skipped += batch.length - placed.length;
+    if (placed.length) {
+      addTracks(catalog, placed, uploaded, Date.now());
+      await publishCatalog(catalog);
+      written += placed.length;
+      log('main', `Progress: ${written}/${fresh.length} tracks written`);
     }
   }
+
+  // Deletions and albums dropped in Drive by hand, seen in the listing made at the start.
+  const before = catalog.tracks.length;
+  const gone = followDrive(catalog, [...allFiles.values()], Date.now());
+  if (gone.length || catalog.tracks.length !== before) await publishCatalog(catalog);
 
   // The search position only moves on when nothing was left behind; otherwise the next run
   // fetches the same pages again and the dedup above skips what is already stored.
-  if (process.env.DRY_RUN === '1') {
-    log('main', '[DRY RUN] Search position not saved');
-  } else if (canAdvance({ stoppedEarly, serverFailures, sourceErrors })) {
-    for (const commit of commits) await commit();
-  } else {
-    log(
-      'main',
-      `Search position kept: stoppedEarly=${stoppedEarly} serverFailures=${serverFailures} sourceErrors=${sourceErrors}`
-    );
-  }
-
-  const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-  log('main', '=== Import Summary ===');
-  for (const stat of allStats) {
-    log(
-      'main',
-      `  ${stat.source}: fetched=${stat.fetched} new=${stat.newTracks} dupes=${stat.skippedDuplicates} errors=${stat.errors}`
-    );
-  }
-  log('main', `Total new tracks written: ${writtenCount}`);
-  log('main', `Completed in ${elapsed}s`);
-  if (results.every((r) => r.status === 'rejected')) process.exitCode = 1;
+  const advance = canAdvance({ stoppedEarly, serverFailures: 0, sourceErrors: source.errors.length });
+  await saveState({
+    ...(advance && source.next ? source.next : state),
+    removed: [...new Set([...state.removed, ...gone])],
+    lastRun: new Date().toISOString(),
+  });
+  log('main', advance ? 'Search position saved' : `Search position kept: stoppedEarly=${stoppedEarly}`);
+  log('main', `Total new tracks written: ${written} (${skipped} could not be downloaded)`);
+  log('main', `Completed in ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
 }
 
-async function getExistingIds(client: SupabaseClient, ids: string[]): Promise<Set<string>> {
-  const existing = new Set<string>();
-  for (let i = 0; i < ids.length; i += EXISTENCE_CHECK_CHUNK) {
-    const chunk = ids.slice(i, i + EXISTENCE_CHECK_CHUNK);
-    if (chunk.length === 0) continue;
-    const { data, error } = await client.from('tracks').select('id').in('id', chunk);
-    if (error) throw new Error(`Existence check failed: ${error.message}`);
-    for (const row of data ?? []) existing.add(row.id as string);
-  }
-  return existing;
-}
-
-async function upsertTracks(client: SupabaseClient, tracks: TrackRecord[]): Promise<void> {
-  for (let i = 0; i < tracks.length; i += WRITE_BATCH_SIZE) {
-    const chunk = tracks.slice(i, i + WRITE_BATCH_SIZE);
-    const { error } = await client
-      .from('tracks')
-      .upsert(chunk, { onConflict: 'id', ignoreDuplicates: true });
-    if (error) throw new Error(`Batch upsert failed: ${error.message}`);
-    log('main', `Wrote batch of ${chunk.length} tracks (${i + chunk.length}/${tracks.length})`);
+/** Downloads a batch from the source and puts it in Drive. A Drive failure throws. */
+async function storeBatch(batch: TrackRecord[], shelf: Shelf, known: Set<string>) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'spotfly-'));
+  const placed: Array<{ track: TrackRecord; path: string }> = [];
+  const covers = new Map<string, string>();
+  try {
+    const queue = [...batch];
+    const worker = async () => {
+      for (let track = queue.shift(); track; track = queue.shift()) {
+        const audio = await downloadToBuffer(track.audio_url, 60000);
+        if (!audio) {
+          log('main', `WARN: could not download ${track.id}, skipping`);
+          continue;
+        }
+        const file = shelf.place(track, known);
+        known.add(file);
+        const folder = file.split('/')[0];
+        await mkdir(path.join(dir, folder), { recursive: true });
+        await writeFile(path.join(dir, file), audio.buffer);
+        placed.push({ track, path: file });
+        if (track.artwork && !covers.has(folder) && !shelf.hasCover(folder)) {
+          covers.set(folder, track.artwork);
+          const cover = await downloadToBuffer(track.artwork, 15000);
+          if (cover) await writeFile(path.join(dir, folder, 'cover.jpg'), cover.buffer);
+          else covers.delete(folder);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: DOWNLOADS }, worker));
+    const uploaded: DriveFile[] = [];
+    if (placed.length) {
+      await uploadTree(dir);
+      for (const folder of new Set(placed.map((p) => p.path.split('/')[0]))) {
+        uploaded.push(...(await listDrive(folder)));
+      }
+    }
+    return { placed, uploaded };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 }
 

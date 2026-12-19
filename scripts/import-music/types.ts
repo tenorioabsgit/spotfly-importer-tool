@@ -1,3 +1,5 @@
+import type { ImportState } from './catalog';
+
 export interface TrackRecord {
   id: string;
   title: string;
@@ -18,14 +20,6 @@ export interface SourceResult {
   sourceName: string;
   tracks: TrackRecord[];
   errors: string[];
-  /** Persists the next search position. Call only once every new track was handled. */
-  commit?: () => Promise<void>;
-}
-
-export interface ImportStats {
-  source: string;
-  fetched: number;
-  newTracks: number;
-  skippedDuplicates: number;
-  errors: number;
+  /** The next search position. Save it only once every new track was handled. */
+  next?: ImportState;
 }

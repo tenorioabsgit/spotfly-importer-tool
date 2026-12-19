@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Dry run: fetch/log only, skip Storage upload and Postgres writes'
+        description: 'Dry run: fetch/log only, write nothing to Drive or the catalogue'
         type: boolean
         default: false
 
@@ -33,10 +33,22 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install rclone
+        run: |
+          curl -fsSLo rclone.deb https://downloads.rclone.org/v1.74.4/rclone-v1.74.4-linux-amd64.deb
+          sudo dpkg -i rclone.deb
+
       - name: Run music import
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           JAMENDO_CLIENT_ID: ${{ secrets.JAMENDO_CLIENT_ID }}
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
           DRY_RUN: ${{ (inputs.dry_run && '1') || '' }}
+          # Scope drive.file: this login only sees files created by this same app
+          # (the Spotfly folder and the old backups), never the rest of the Drive.
+          RCLONE_CONFIG_SPOTFLY_TYPE: drive
+          RCLONE_CONFIG_SPOTFLY_SCOPE: drive.file
+          RCLONE_CONFIG_SPOTFLY_ROOT_FOLDER_ID: 1JI8Auways6f-tLv8-Jj3diT2cfCiKCku
+          RCLONE_CONFIG_SPOTFLY_CLIENT_ID: ${{ secrets.DRIVE_CLIENT_ID }}
+          RCLONE_CONFIG_SPOTFLY_CLIENT_SECRET: ${{ secrets.DRIVE_CLIENT_SECRET }}
+          RCLONE_CONFIG_SPOTFLY_TOKEN: ${{ secrets.DRIVE_TOKEN }}
         run: npx tsx scripts/import-music/index.ts
